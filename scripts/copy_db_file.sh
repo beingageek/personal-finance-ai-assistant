@@ -1,0 +1,1 @@
+docker cp finance-mcp-server:/data/database/finance.db ./data/database/finance.db

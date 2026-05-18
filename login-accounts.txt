@@ -1,0 +1,7 @@
+Grafana
+Username: admin
+Password: GrafaN1
+
+Firefly III
+Email: admin@demo.com
+Password: fireflyFIREFLY#33

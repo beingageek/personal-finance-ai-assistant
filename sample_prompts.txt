@@ -1,0 +1,29 @@
+#1:
+Use the Finance Ingestion tool to list my PDF statements in folder - /data/statements/
+
+#2:
+Process the first file for Chris Redfield for the December 2024 file.
+
+Do these steps:
+1) Parse the transactions records. Show transactions records to me, do not exclude any transactions from the file.
+2) Write transactions records to the DB. Show to me how many transactions records were added to the DB. Account name is "Chris Redfield", and the use the PDF filename as the source file.
+
+#3:
+Process the remaining files now. Process each file and show me the number of transactions added for each file.
+
+#4:
+One transaction was missed. Add this transaction to the DB:
+Date = 2024-12-17
+Description = Raccoon City Jackets
+Amount = -50.00
+Type = debit
+Account = Chris Redfield 
+SourceFile = CHRIS_REDFIELD_December_2024.pdf
+
+$5:
+Use the Finance Query to get transaction aggregates for a specific account. Use account 'Chris Redfield' with start date of 2024-10-01 and end date of 2025-03-301 
+Do not interpret the results, and do not exclude any data. Show all the results as retrieved by the tool. 
+Shows results in a fixed table format, with columns: Account, Source File, Type, Transaction Count, Total Amount.
+
+#6:
+Now, make the tool call using account 'Chris Redfield', and date range 2020-01-01 to 2020-12-31

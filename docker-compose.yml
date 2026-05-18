@@ -1,0 +1,202 @@
+# Docker Compose file for Personal Finance AI Assistant - CPU Only
+
+services:
+
+  # ─────────────────────────────────────────────
+  # Init Container
+  # Copies data on startup for isolated access
+  # ─────────────────────────────────────────────
+  data-init:
+    image: alpine:latest
+    container_name: finance-data-init
+    volumes:
+      - ./data:/host_data:ro
+      - finance-data:/data
+    # We copy the data, then recursively set owner/group to 1001
+    command: >
+      sh -c "rm -rf /data/* && 
+             cp -a /host_data/. /data/ && 
+             chown -R 1001:1001 /data && 
+             chmod -R 775 /data"
+
+  # ─────────────────────────────────────────────
+  # MCP Server
+  # Hosts both ingestion and query agent tools
+  # ─────────────────────────────────────────────
+  mcp-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: finance-mcp-server
+    restart: unless-stopped
+    volumes:
+      - finance-data:/data                        # Internal volume access only
+    environment:
+      - LLM_BASE_URL=http://finance-llama-cpp:8080
+      - LLM_MODEL=Ministral-3-3B-Instruct-2512-Q4_K_M
+      - LLM_EXTRACTION_MODEL=Ministral-3-3B-Instruct-2512-Q4_K_M
+      - SQLITE_DB_PATH=/data/database/finance.db
+      - PDF_INPUT_DIR=/data/statements
+      - MCP_PORT=8080
+    ports:
+      - "8082:8080" # Access via http://localhost:8082 on your host
+    networks:
+      - finance-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    depends_on:
+      data-init:
+        condition: service_completed_successfully
+
+  # ─────────────────────────────────────────────
+  # llama.cpp — LLM Server & Web UI
+  # Connects internally to MCP server
+  # ─────────────────────────────────────────────
+  llama-cpp:
+    image: ghcr.io/ggml-org/llama.cpp:server    # For non-CUDA GPUs
+    container_name: finance-llama-cpp
+    restart: unless-stopped
+    ports:
+      - "8081:8080"
+    volumes:
+      - finance-data:/data                        # Internal volume access
+    command:
+      - "-m"
+      - "/data/llm_model/Ministral-3-3B-Instruct-2512-Q4_K_M.gguf"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8080"
+      - "--n-gpu-layers"
+      - "99"
+      - "--ctx-size"
+      - "32768"
+      - "--flash-attn"
+      - "on"
+      - "--cache-type-k"
+      - "q8_0"
+      - "--cache-type-v"
+      - "q8_0"
+      - "--temperature"
+      - "0"
+      - "--seed"
+      - "42"
+    networks:
+      - finance-net
+    depends_on:
+      data-init:
+        condition: service_completed_successfully
+      mcp-server:
+        condition: service_healthy
+
+  # ─────────────────────────────────────────────
+  # Open WebUI — Chat Interface
+  # Connects to Ollama on host and MCP server
+  # Primary UI for interacting with agents
+  # ─────────────────────────────────────────────
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: finance-webui
+    restart: unless-stopped
+    ports:
+      - "3000:8080"
+    volumes:
+      - open-webui-data:/app/backend/data
+    environment:
+      - OPENAI_API_BASE=http://finance-llama-cpp:8080/v1 # Open WebUI expects OPENAI_API_BASE
+      - WEBUI_AUTH=false                              # set to true and add users for multi-user
+      - WEBUI_NAME=Finance Assistant
+      - OFFLINE_MODE=True
+      - HF_HUB_OFFLINE=1
+    networks:
+      - finance-net
+    depends_on:
+      - llama-cpp
+      - mcp-server
+
+  # ─────────────────────────────────────────────
+  # Grafana — Optional Dashboard / Visualization
+  # Connects directly to SQLite via plugin
+  # Disable this service if using Firefly only
+  # ─────────────────────────────────────────────
+  grafana:
+    build:
+      context: ./docker-grafana       # Points to a separate Dockerfile
+    container_name: finance-grafana
+    restart: unless-stopped
+    ports:
+      - "3001:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./data/database:/data/database:ro         # read-only access to SQLite
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD}
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_INSTALL_PLUGINS=frser-sqlite-datasource
+    networks:
+      - finance-net
+    profiles:
+      - grafana                                   # only starts with: docker compose --profile grafana up
+
+  # ─────────────────────────────────────────────
+  # Firefly III — Personal Finance Manager
+  # Visualization and budgeting UI
+  # ─────────────────────────────────────────────
+  firefly:
+    image: fireflyiii/core:latest
+    container_name: finance-firefly
+    restart: unless-stopped
+    ports:
+      - "3002:8080"
+    volumes:
+      - firefly-upload:/var/www/html/storage/upload
+      - firefly-db:/var/www/html/storage/database
+    environment:
+      - APP_ENV=local
+      - APP_DEBUG=false
+      - APP_KEY=${FIREFLY_APP_KEY}                # generate with: openssl rand -base64 32
+      - DB_CONNECTION=sqlite
+      - DB_DATABASE=/var/www/html/storage/database/firefly.db
+      - TRUSTED_PROXIES=*
+      - APP_URL=http://localhost:3002
+      - AUTO_RUN_MIGRATION=true
+    networks:
+      - finance-net
+
+  firefly-importer:
+    image: fireflyiii/data-importer:latest
+    container_name: firefly-importer
+    ports:
+      - "3003:8080"
+    environment:
+      - FIREFLY_III_URL=http://finance-firefly:8080
+      - FIREFLY_III_ACCESS_TOKEN=${FIREFLY_AUTH_TOKEN}
+    networks:
+      - finance-net
+
+# ─────────────────────────────────────────────
+# Named Volumes
+# ─────────────────────────────────────────────
+volumes:
+  finance-data:
+  open-webui-data:
+  grafana-data:
+  firefly-upload:
+  firefly-db:
+
+# ─────────────────────────────────────────────
+# Network
+# ─────────────────────────────────────────────
+networks:
+  finance-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.16.238.0/24
+          gateway: 172.16.238.1
+    driver_opts:
+      com.docker.network.bridge.name: "br-finance"
+      com.docker.network.bridge.enable_ip_masquerade: "false"

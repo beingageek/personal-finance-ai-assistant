@@ -1,0 +1,189 @@
+# Docker Compose file for dual LLM (Ministral for Open WebUI + Gemma for text parsing) setup
+
+services:
+
+  # ─────────────────────────────────────────────
+  # Init Container
+  # Copies data on startup for isolated access
+  # ─────────────────────────────────────────────
+  data-init:
+    image: alpine:latest
+    container_name: finance-data-init
+    volumes:
+      - ./data:/host_data:ro
+      - finance-data:/data
+    # We copy the data, then recursively set owner/group to 1001
+    command: >
+      sh -c "rm -rf /data/* && 
+             cp -a /host_data/. /data/ && 
+             chown -R 1001:1001 /data && 
+             chmod -R 775 /data"
+
+  # ─────────────────────────────────────────────
+  # MCP Server
+  # Hosts both ingestion and query agent tools
+  # ─────────────────────────────────────────────
+  mcp-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: finance-mcp-server
+    restart: unless-stopped
+    volumes:
+      - finance-data:/data                        # Internal volume access only
+    environment:
+      - LLM_BASE_URL=http://finance-llama-cpp-gemma:8080
+      - LLM_MODEL=gemma-3-4b-it-Q4_K_M
+      - LLM_EXTRACTION_MODEL=gemma-3-4b-it-Q4_K_M
+      - SQLITE_DB_PATH=/data/database/finance.db
+      - PDF_INPUT_DIR=/data/statements
+      - MCP_PORT=8080
+    ports:
+      - "8082:8080" # Access via http://localhost:8082 on your host
+    networks:
+      - finance-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    depends_on:
+      data-init:
+        condition: service_completed_successfully
+
+  # ─────────────────────────────────────────────
+  # llama.cpp — LLM Server & Web UI
+  # Connects internally to MCP server
+  # ─────────────────────────────────────────────
+  llama-cpp:
+    # image: ghcr.io/ggml-org/llama.cpp:server
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    container_name: finance-llama-cpp
+    restart: unless-stopped
+    ports:
+      - "8081:8080"
+    volumes:
+      - finance-data:/data                        # Internal volume access
+    # Use 'deploy' to grant the container access to your RTX GPU
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all # 1 or 'all'
+              capabilities: [gpu]
+    command:
+      - "-m"
+      - "/data/llm_model/Ministral-3-3B-Instruct-2512-Q4_K_M.gguf"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8080"
+      - "--n-gpu-layers"
+      - "99"
+      - "--ctx-size"
+      - "16384"
+      - "--flash-attn"
+      - "on"
+      - "--cache-type-k"
+      - "q4_0"
+      - "--cache-type-v"
+      - "q4_0"
+    networks:
+      - finance-net
+    depends_on:
+      data-init:
+        condition: service_completed_successfully
+      mcp-server:
+        condition: service_healthy
+
+  # ─────────────────────────────────────────────
+  # llama.cpp — LLM Server for Text parsing
+  # Connects internally to MCP server
+  # ─────────────────────────────────────────────
+  llama-cpp-gemma:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    container_name: finance-llama-cpp-gemma
+    restart: unless-stopped
+    ports:
+      - "8083:8080"
+    volumes:
+      - finance-data:/data                        # Internal volume access
+    # Use 'deploy' to grant the container access to your RTX GPU
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all # 1 or 'all'
+              capabilities: [gpu]
+    command:
+      - "-m"
+      - "/data/llm_model/gemma-3-4b-it-Q4_K_M.gguf"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8080"
+      - "--n-gpu-layers"
+      - "99"
+      - "--ctx-size"
+      - "16384"
+      - "--flash-attn"
+      - "on"
+      - "--cache-type-k"
+      - "q4_0"
+      - "--cache-type-v"
+      - "q4_0"
+    networks:
+      - finance-net
+    depends_on:
+      data-init:
+        condition: service_completed_successfully
+      mcp-server:
+        condition: service_healthy
+
+  # ─────────────────────────────────────────────
+  # Open WebUI — Chat Interface
+  # Connects to Ollama on host and MCP server
+  # Primary UI for interacting with agents
+  # ─────────────────────────────────────────────
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: finance-webui
+    restart: unless-stopped
+    ports:
+      - "3000:8080"
+    volumes:
+      - open-webui-data:/app/backend/data
+    environment:
+      - OPENAI_API_BASE=http://finance-llama-cpp:8080/v1 # Open WebUI expects OPENAI_API_BASE
+      - WEBUI_AUTH=false                              # set to true and add users for multi-user
+      - WEBUI_NAME=Finance Assistant
+      - OFFLINE_MODE=True
+      - HF_HUB_OFFLINE=1
+    networks:
+      - finance-net
+    depends_on:
+      - llama-cpp
+      - mcp-server
+
+# ─────────────────────────────────────────────
+# Named Volumes
+# ─────────────────────────────────────────────
+volumes:
+  finance-data:
+  open-webui-data:
+
+# ─────────────────────────────────────────────
+# Network
+# ─────────────────────────────────────────────
+networks:
+  finance-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.16.238.0/24
+          gateway: 172.16.238.1
+    driver_opts:
+      com.docker.network.bridge.name: "br-finance"
+      com.docker.network.bridge.enable_ip_masquerade: "false"
